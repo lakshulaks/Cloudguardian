@@ -163,47 +163,60 @@ class _MongoCollection:
 class _MongoDB:
     def __init__(self, db):
         self.db = db
-        try:
-            self.db["admins"].create_index("username", unique=True)
-            self.db["employees"].create_index("employee_id", unique=True)
-            self.db["employees"].create_index("username", unique=True)
-            self.db["employees"].create_index("email")
-            self.db["email_otps"].create_index("email", unique=True)
-            self.db["email_otps"].create_index("expires_at", expireAfterSeconds=0)
-            self.db["login_security_states"].create_index("employee_id", unique=True)
-            self.db["stepup_challenges"].create_index("challenge_id", unique=True)
-            self.db["stepup_challenges"].create_index("expires_at", expireAfterSeconds=0)
-            self.db["security_incidents"].create_index([("created_at", -1)])
-            self.db["remediation_plans"].create_index("incident_id")
-            self.db["approval_requests"].create_index("request_id", unique=True)
-            self.db["approval_requests"].create_index("expires_at", expireAfterSeconds=0)
-            self.db["remediation_execution_logs"].create_index("incident_id")
-            self.db["recovery_verification"].create_index("incident_id")
-            self.db["security_audit_logs"].create_index([("created_at", -1)])
-            self.db["employee_login_records"].create_index("employee_id")
-            self.db["employee_logout_records"].create_index("employee_id")
-            self.db["attendance_history"].create_index([("employee_id", 1), ("date", -1)])
-            self.db["cloud_activity_logs"].create_index([("created_at", -1)])
-            self.db["cloud_activity_logs"].create_index("activity_type")
-            self.db["cloud_activity_logs"].create_index("employee_id")
-            self.db["cloud_activity_logs"].create_index("status")
-            self.db["cloud_activity_logs"].create_index("date")
-            self.db["threat_alerts"].create_index([("created_at", -1)])
-            self.db["threat_alerts"].create_index("userId")
-            self.db["threat_alerts"].create_index("status")
-            self.db["threat_alerts"].create_index("severity")
-            self.db["behaviour_baselines"].create_index("employee_id", unique=True)
-            self.db["behaviour_anomalies"].create_index([("created_at", -1)])
-            self.db["behaviour_anomalies"].create_index("employee_id")
-            self.db["behaviour_logs"].create_index([("user", 1), ("timestamp", 1)])
-            self.db["risk_assessments"].create_index("event_id", unique=True)
-            self.db["risk_assessments"].create_index("risk_level")
-            self.db["risk_assessments"].create_index("employee_id")
-            self.db["risk_assessments"].create_index("assessed_at")
-            self.db["events"].create_index("event_id")
-            self.db["events"].create_index("timestamp")
-        except Exception:
-            pass
+        indexes = [
+            ("admins", "username", {"unique": True}),
+            ("employees", "employee_id", {"unique": True}),
+            ("employees", "username", {"unique": True}),
+            ("employees", "email", {}),
+            ("email_otps", "email", {"unique": True}),
+            ("email_otps", "expires_at", {"expireAfterSeconds": 0}),
+            ("login_security_states", "employee_id", {"unique": True}),
+            ("stepup_challenges", "challenge_id", {"unique": True}),
+            ("stepup_challenges", "expires_at", {"expireAfterSeconds": 0}),
+            ("security_incidents", [("created_at", -1)], {}),
+            ("remediation_plans", "incident_id", {}),
+            ("approval_requests", "request_id", {"unique": True}),
+            ("approval_requests", "expires_at", {"expireAfterSeconds": 0}),
+            ("remediation_execution_logs", "incident_id", {}),
+            ("recovery_verification", "incident_id", {}),
+            ("security_audit_logs", [("created_at", -1)], {}),
+            ("employee_login_records", "employee_id", {}),
+            ("employee_logout_records", "employee_id", {}),
+            ("attendance_history", [("employee_id", 1), ("date", -1)], {}),
+            ("cloud_activity_logs", [("created_at", -1)], {}),
+            ("cloud_activity_logs", "activity_type", {}),
+            ("cloud_activity_logs", "employee_id", {}),
+            ("cloud_activity_logs", "status", {}),
+            ("cloud_activity_logs", "date", {}),
+            ("threat_alerts", [("created_at", -1)], {}),
+            ("threat_alerts", "userId", {}),
+            ("threat_alerts", "status", {}),
+            ("threat_alerts", "severity", {}),
+            ("behaviour_baselines", "employee_id", {"unique": True}),
+            ("behaviour_anomalies", [("created_at", -1)], {}),
+            ("behaviour_anomalies", "employee_id", {}),
+            ("behaviour_logs", [("user", 1), ("timestamp", 1)], {}),
+            ("risk_assessments", "event_id", {"unique": True}),
+            ("risk_assessments", "risk_level", {}),
+            ("risk_assessments", "employee_id", {}),
+            ("risk_assessments", "assessed_at", {}),
+            ("events", "event_id", {}),
+            ("events", "timestamp", {}),
+            ("rate_limits", "key", {"unique": True}),
+            ("cloud_config", "key", {"unique": True}),
+            ("findings", "finding_id", {"unique": True}),
+            ("employee_file_logs", "employee_id", {}),
+            ("generated_reports", "report_id", {"unique": True}),
+            ("generated_reports", [("created_at", -1)], {}),
+            ("xai_chats", "chat_id", {"unique": True}),
+            ("xai_chats", "assessment_id", {}),
+            ("xai_chats", [("updated_at", -1)], {}),
+        ]
+        for col, keys, opts in indexes:
+            try:
+                self.db[col].create_index(keys, **opts)
+            except Exception:
+                pass
 
     def __getitem__(self, name):
         return _MongoCollection(self.db[name])
@@ -214,7 +227,7 @@ def get_db():
     try:
         # pyrefly: ignore[missing-import]
         from pymongo import MongoClient
-        kwargs = {"serverSelectionTimeoutMS": 5000}
+        kwargs = {"serverSelectionTimeoutMS": 10000}
         if Config.MONGO_URI.startswith("mongodb+srv://"):
             try:
                 import certifi
