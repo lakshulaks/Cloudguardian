@@ -1237,6 +1237,41 @@ def bootstrap():
             })
 
 
+_bootstrapped = False
+_bootstrap_lock = threading.Lock()
+
+
+@app.before_request
+def _ensure_bootstrapped():
+    """Ensure DB is seeded once on WSGI/Vercel cold starts when admins collection is empty."""
+    global _bootstrapped
+    if _bootstrapped or os.environ.get("CG_TESTING") == "1":
+        return
+    if request.path.startswith("/static/") or request.path == "/api/health":
+        return
+    with _bootstrap_lock:
+        if _bootstrapped:
+            return
+        try:
+            if db["admins"].count() == 0:
+                bootstrap()
+        except Exception:
+            pass
+        _bootstrapped = True
+
+
+@app.route("/api/health")
+def api_health():
+    return jsonify(
+        ok=True,
+        db_backend=DB_BACKEND,
+        db_name=Config.MONGO_DB,
+        mongo_configured=bool(Config.MONGO_URI and "localhost" not in Config.MONGO_URI),
+        smtp_configured=bool(Config.SMTP_EMAIL and Config.SMTP_APP_PASSWORD),
+        vercel=bool(os.environ.get("VERCEL")),
+    )
+
+
 # ------------------------------------------------------------------ Employee session lifecycle
 def _emit_monitoring_update(event_type, emp_doc, detail=""):
     payload = {
@@ -1959,7 +1994,7 @@ def api_security_unlock(employee_id):
     return jsonify(ok=True)
 
 
-def _create_and_send_otp(email, name=""):
+def _create_and_send_otp(email, name="", role=None):
     """Generate a 6-digit OTP, store its hash with 5-min expiry in MongoDB, and send via Gmail SMTP."""
     email = email.strip().lower()
     otp = generate_otp()
@@ -1967,8 +2002,7 @@ def _create_and_send_otp(email, name=""):
     expires_at = now_utc + timedelta(minutes=Config.OTP_EXPIRY_MINUTES)
     existing = db["email_otps"].find_one({"email": email})
     resend_count = int(existing.get("resend_count", 0)) + 1 if existing else 0
-    db["email_otps"].delete_many({"email": email})
-    db["email_otps"].insert_one({
+    doc = {
         "email": email,
         "otp_hash": generate_password_hash(otp),
         "attempts": 0,
@@ -1978,8 +2012,16 @@ def _create_and_send_otp(email, name=""):
         "expires_at": expires_at,
         "expires_at_iso": expires_at.isoformat(),
         "created_at": now_utc.isoformat(),
-    })
-    send_otp_email(email, otp, name)
+    }
+    if role:
+        doc["role"] = role
+    db["email_otps"].delete_many({"email": email})
+    db["email_otps"].insert_one(doc)
+    try:
+        send_otp_email(email, otp, name)
+    except Exception:
+        db["email_otps"].delete_many({"email": email})
+        raise
     return otp
 
 
@@ -2100,11 +2142,15 @@ def register():
                         "created_at": now_dt().strftime("%Y-%m-%d %H:%M:%S"),
                     })
                 try:
-                    _create_and_send_otp(email, name)
-                    db["email_otps"].update_one({"email": email}, {"$set": {"role": "admin"}})
+                    _create_and_send_otp(email, name, role="admin")
                 except Exception as exc:
                     error = f"Failed to send verification OTP email: {exc}"
                 else:
+                    record_cloud_log(
+                        "CLOUD_ACTIVITY", "SUCCESS",
+                        employee_id=username or email, employee_name=name,
+                        resource="/register", details=f"Admin account '{email}' registered, OTP sent",
+                    )
                     return redirect(url_for("verify_otp", email=email, msg="A 6-digit OTP has been sent to your admin email."))
         else:
             existing_email = db["employees"].find_one({"email": email})
@@ -2146,11 +2192,18 @@ def register():
                         "last_logout_time": None,
                         "created_at": now_dt().strftime("%Y-%m-%d %H:%M:%S"),
                     })
+                reg_emp = db["employees"].find_one({"email": email})
                 try:
-                    _create_and_send_otp(email, name)
+                    _create_and_send_otp(email, name, role="employee")
                 except Exception as exc:
                     error = f"Failed to send verification OTP email: {exc}"
                 else:
+                    if reg_emp:
+                        record_cloud_log(
+                            "CLOUD_ACTIVITY", "SUCCESS",
+                            employee_id=reg_emp["employee_id"], employee_name=name,
+                            resource="/register", details=f"Account '{email}' registered, verification OTP sent",
+                        )
                     return redirect(url_for("verify_otp", email=email, msg="A 6-digit OTP has been sent to your email."))
     return render_template("register.html", error=error, form_name=form_name, form_email=form_email, form_role=form_role)
 
@@ -2206,13 +2259,11 @@ def api_resend_otp():
             wait = int(Config.OTP_RESEND_COOLDOWN_SEC - elapsed) + 1
             return jsonify(error=f"Please wait {wait}s before requesting another OTP.", retry_after=wait), 429
 
-    _record_fail_attempt(rl_key)
     try:
-        _create_and_send_otp(email, acc.get("name", ""))
-        if acc.get("role") == "admin":
-            db["email_otps"].update_one({"email": email}, {"$set": {"role": "admin"}})
+        _create_and_send_otp(email, acc.get("name", ""), role="admin" if acc.get("role") == "admin" else "employee")
     except Exception as exc:
         return jsonify(error=f"Failed to send OTP email: {exc}"), 500
+    _record_fail_attempt(rl_key)
     return jsonify(ok=True, cooldown=Config.OTP_RESEND_COOLDOWN_SEC, message=f"A new 6-digit OTP has been sent to {email}.")
 
 
@@ -2233,6 +2284,11 @@ def admin_login():
                     mode="admin",
                 )
             token = create_jwt(adm["username"], "admin", adm.get("name", "Administrator"))
+            record_cloud_log(
+                "LOGIN", "SUCCESS",
+                employee_id=adm.get("username", uname), employee_name=adm.get("name", "Administrator"),
+                resource="/admin/login", details=f"Admin '{adm.get('username', uname)}' logged in - SUCCESS", ip_address=ip,
+            )
             resp = redirect(url_for("dashboard"))
             resp.set_cookie("auth_token", token, httponly=True, samesite="Lax", max_age=Config.JWT_EXPIRY_HOURS * 3600)
             resp.set_cookie("admin_auth_token", token, httponly=True, samesite="Lax", max_age=Config.JWT_EXPIRY_HOURS * 3600)
@@ -2264,7 +2320,19 @@ def api_auth_login():
         return jsonify(error="Invalid administrator credentials"), 401
     rl_key = f"login:{ip}:{uname}"
     emp = db["employees"].find_one({"email": uname.lower()}) or db["employees"].find_one({"username": uname})
+    if emp:
+        locked, lock_rem, _ = _is_account_locked(emp["employee_id"])
+        if locked:
+            record_cloud_log(
+                "UNAUTHORIZED_ACCESS", "DENIED",
+                employee_id=emp["employee_id"], employee_name=emp["name"],
+                resource="/api/auth/login", failure_reason="Account temporarily locked",
+                details=f"Locked account API login attempt for '{uname}' - DENIED ({lock_rem})", ip_address=ip,
+            )
+            return jsonify(error=f"Account is locked ({lock_rem}). Contact your administrator."), 423
     if _is_rate_limited(rl_key):
+        if emp:
+            _record_sec_login_attempt(emp, ip, "FAILED")
         record_cloud_log(
             "UNAUTHORIZED_ACCESS", "DENIED",
             employee_id=emp["employee_id"] if emp else (uname or "UNKNOWN"),
@@ -2275,6 +2343,8 @@ def api_auth_login():
         return jsonify(error="Too many failed login attempts (max 3). Access denied."), 429
     if not emp or not check_password_hash(emp["password_hash"], pwd):
         _record_fail_attempt(rl_key)
+        if emp:
+            _record_sec_login_attempt(emp, ip, "FAILED")
         record_cloud_log(
             "FAILED_LOGIN", "FAILED",
             employee_id=emp["employee_id"] if emp else (uname or "UNKNOWN"),
@@ -2294,6 +2364,7 @@ def api_auth_login():
         )
         return jsonify(error="Account is deactivated"), 403
     _clear_fail_attempts(rl_key)
+    _record_sec_login_attempt(emp, ip, "SUCCESS")
     sid, d, t = _record_employee_login(emp, ip)
     token = create_jwt(emp["username"], "employee", emp["name"], emp["employee_id"], sid)
     resp = jsonify(ok=True, role="employee", token=token, employee_id=emp["employee_id"], name=emp["name"], login_date=d, login_time=t)

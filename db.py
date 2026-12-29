@@ -237,7 +237,9 @@ def get_db():
         client = MongoClient(Config.MONGO_URI, **kwargs)
         client.admin.command("ping")
         return _MongoDB(client[Config.MONGO_DB]), "mongodb"
-    except Exception:
+    except Exception as exc:
         if not Config.ALLOW_FALLBACK_DB:
             raise
+        import sys
+        print(f"[DB WARNING] MongoDB unreachable ({exc}); using json-fallback store.", file=sys.stderr)
         return _FallbackStore(Config.FALLBACK_DB_FILE), "json-fallback"
